@@ -1,6 +1,6 @@
 // src/bin.ts
 import { register } from "node:module";
-import * as path2 from "node:path";
+import * as path3 from "node:path";
 import * as url from "node:url";
 
 // src/config.ts
@@ -109,14 +109,14 @@ function resolveExtends(extendsVal, fromDir) {
     const resolved = path.resolve(fromDir, extendsVal);
     return resolved.endsWith(".json") ? resolved : resolved + ".json";
   }
-  const require2 = createRequire(path.join(fromDir, "package.json"));
+  const require3 = createRequire(path.join(fromDir, "package.json"));
   try {
-    return require2.resolve(extendsVal);
+    return require3.resolve(extendsVal);
   } catch {
     try {
-      return require2.resolve(extendsVal + "/tsconfig.json");
+      return require3.resolve(extendsVal + "/tsconfig.json");
     } catch {
-      return require2.resolve(extendsVal + ".json");
+      return require3.resolve(extendsVal + ".json");
     }
   }
 }
@@ -182,13 +182,372 @@ function loadConfigForDir(dir) {
   return result;
 }
 
+// src/cjs.ts
+import * as fs2 from "node:fs";
+import * as path2 from "node:path";
+import Module from "node:module";
+
+// src/transform.ts
+import { createRequire as createRequire2 } from "node:module";
+var require2 = createRequire2(import.meta.url);
+var { transformSync } = require2("esbuild");
+function getRuntimeType(typeStr) {
+  typeStr = typeStr.replace(/\s+/g, "");
+  typeStr = typeStr.replace(/^readonly(?=[A-Za-z_$[{(])/, "");
+  if (!typeStr || typeStr.includes("|") || typeStr.includes("&") || typeStr === "any" || typeStr === "unknown" || typeStr === "never") {
+    return "Object";
+  }
+  if (typeStr === "void") {
+    return "undefined";
+  }
+  if (typeStr.endsWith("[]")) {
+    return 'typeof Array === "undefined" ? Object : Array';
+  }
+  const genericMatch = typeStr.match(/^([A-Za-z_$][\w$]*)<.*>$/);
+  if (genericMatch) {
+    const base = genericMatch[1];
+    return `typeof ${base} === "undefined" ? Object : ${base}`;
+  }
+  const mapped = {
+    "string": "String",
+    "number": "Number",
+    "boolean": "Boolean",
+    "bigint": "BigInt",
+    "symbol": "Symbol",
+    "undefined": "undefined",
+    "object": "Object",
+    "function": "Function"
+  };
+  const lower = typeStr.toLowerCase();
+  if (mapped[lower]) {
+    const val = mapped[lower];
+    if (val !== "undefined") {
+      return `typeof ${val} === "undefined" ? Object : ${val}`;
+    }
+    return val;
+  }
+  if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(typeStr)) {
+    return "Object";
+  }
+  const parts = typeStr.split(".");
+  const checks = [];
+  let current = parts[0];
+  checks.push(`typeof ${current} === "undefined"`);
+  for (let i = 1; i < parts.length; i++) {
+    current += "." + parts[i];
+    checks.push(`typeof ${current} === "undefined"`);
+  }
+  let result = current;
+  for (let i = checks.length - 1; i >= 0; i--) {
+    result = `${checks[i]} ? Object : (${result})`;
+  }
+  return result;
+}
+function splitTopLevel(input, delimiter) {
+  const parts = [];
+  let current = "";
+  let depth = 0;
+  let angleDepth = 0;
+  let quote = "";
+  for (let i = 0; i < input.length; i++) {
+    const char = input[i];
+    if (quote) {
+      current += char;
+      if (char === "\\" && i + 1 < input.length) {
+        current += input[++i];
+      } else if (char === quote) {
+        quote = "";
+      }
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "`") {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === "(" || char === "[" || char === "{") depth++;
+    else if (char === ")" || char === "]" || char === "}") depth--;
+    else if (char === "<") angleDepth++;
+    else if (char === ">" && input[i - 1] !== "=" && angleDepth > 0) angleDepth--;
+    if (char === delimiter && depth === 0 && angleDepth === 0) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  parts.push(current);
+  return parts;
+}
+function getParamType(param) {
+  const trimmed = param.trim();
+  if (!trimmed) return "Object";
+  let colon = -1;
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    const char = trimmed[i];
+    if (quote) {
+      if (char === "\\") {
+        i++;
+        continue;
+      }
+      if (char === quote) quote = "";
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "`") {
+      quote = char;
+      continue;
+    }
+    if (char === "(" || char === "[" || char === "{" || char === "<") depth++;
+    else if (char === ")" || char === "]" || char === "}" || char === ">") {
+      if (depth > 0) depth--;
+    } else if (char === ":" && depth === 0) {
+      colon = i;
+      break;
+    }
+  }
+  if (colon === -1) return "Object";
+  let typeStr = trimmed.slice(colon + 1).trim();
+  depth = 0;
+  quote = "";
+  for (let i = 0; i < typeStr.length; i++) {
+    const char = typeStr[i];
+    if (quote) {
+      if (char === "\\") {
+        i++;
+        continue;
+      }
+      if (char === quote) quote = "";
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "`") {
+      quote = char;
+      continue;
+    }
+    if (char === "(" || char === "[" || char === "{" || char === "<") depth++;
+    else if (char === ")" || char === "]" || char === "}" || char === ">") {
+      if (depth > 0) depth--;
+    } else if (char === "=" && typeStr[i + 1] !== ">" && depth === 0) {
+      typeStr = typeStr.slice(0, i).trim();
+      break;
+    }
+  }
+  return typeStr || "Object";
+}
+function braceDelta(line) {
+  let delta = 0;
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    if (quote) {
+      if (char === "\\") {
+        i++;
+        continue;
+      }
+      if (char === quote) quote = "";
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "`") {
+      quote = char;
+      continue;
+    }
+    if (char === "/" && line[i + 1] === "/") break;
+    if (char === "{") delta++;
+    else if (char === "}") delta--;
+  }
+  return delta;
+}
+function addMetadataDecorators(code) {
+  const lines = code.split("\n");
+  const newLines = [...lines];
+  const insertions = [];
+  let inClass = false;
+  let classDepth = 0;
+  let classDecoratorEnd = -1;
+  let classIndent = "";
+  let constructorParamTypes = [];
+  let currentDecorators = [];
+  const addClassMetadata = () => {
+    insertions.push({
+      line: classDecoratorEnd,
+      content: [`${classIndent}@__metadata("design:paramtypes", [${constructorParamTypes.join(", ")}])`]
+    });
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimLine = line.trim();
+    if (trimLine.startsWith("@")) {
+      currentDecorators.push(i);
+      continue;
+    }
+    if (/^(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+/.test(trimLine)) {
+      inClass = true;
+      constructorParamTypes = [];
+      classIndent = line.match(/^\s*/)?.[0] || "";
+      classDecoratorEnd = currentDecorators.length > 0 ? currentDecorators[currentDecorators.length - 1] + 1 : i;
+      classDepth = braceDelta(line);
+      currentDecorators = [];
+      if (classDepth <= 0 && line.includes("{")) {
+        addClassMetadata();
+        inClass = false;
+      }
+      continue;
+    }
+    if (inClass) {
+      classDepth += braceDelta(line);
+      if (classDepth <= 0) {
+        addClassMetadata();
+        inClass = false;
+        currentDecorators = [];
+        continue;
+      }
+      const propMatch = trimLine.match(/^((?:public|private|protected|static|readonly)\s+)*(\w+)\s*:\s*([^;]+);$/);
+      if (propMatch && !trimLine.includes("(")) {
+        const typeStr = propMatch[3];
+        const runtimeType = getRuntimeType(typeStr);
+        const indent = line.match(/^\s*/)?.[0] || "";
+        const metadataLine = `${indent}@__metadata("design:type", ${runtimeType})`;
+        const insertLine = currentDecorators.length > 0 ? currentDecorators[currentDecorators.length - 1] + 1 : i;
+        insertions.push({ line: insertLine, content: [metadataLine] });
+        currentDecorators = [];
+        continue;
+      }
+      const methodMatch = trimLine.match(/^((?:public|private|protected|static|async)\s+)*(\w+)\s*\(([^)]*)\)\s*:\s*([^ {;]+)(;| \{)?$/);
+      if (methodMatch) {
+        const paramsStr = methodMatch[3];
+        const returnStr = methodMatch[4];
+        const paramTypes = paramsStr ? splitTopLevel(paramsStr, ",").filter((p) => p.trim()).map((p) => getRuntimeType(getParamType(p))) : [];
+        const runtimeReturn = getRuntimeType(returnStr);
+        const indent = line.match(/^\s*/)?.[0] || "";
+        const metas = [
+          `${indent}@__metadata("design:type", Function)`,
+          `${indent}@__metadata("design:paramtypes", [${paramTypes.join(", ")}])`,
+          `${indent}@__metadata("design:returntype", ${runtimeReturn})`
+        ];
+        const insertLine = currentDecorators.length > 0 ? currentDecorators[currentDecorators.length - 1] + 1 : i;
+        insertions.push({ line: insertLine, content: metas });
+        currentDecorators = [];
+        continue;
+      }
+      const ctorMatch = trimLine.match(/^(?:(public|private|protected)\s+)?constructor\s*\(\s*(.*?)\s*\)\s*(?:\{|$|;)/);
+      if (ctorMatch) {
+        const paramsStr = ctorMatch[2];
+        constructorParamTypes = paramsStr ? splitTopLevel(paramsStr, ",").filter((p) => p.trim()).map((p) => getRuntimeType(getParamType(p))) : [];
+        currentDecorators = [];
+        continue;
+      }
+    }
+    currentDecorators = [];
+  }
+  insertions.sort((a, b) => b.line - a.line);
+  for (const ins of insertions) {
+    newLines.splice(ins.line, 0, ...ins.content);
+  }
+  return newLines.join("\n");
+}
+var metadataHelper = `
+var __metadata = (this && this.__metadata) || function (k, v) {
+    if (typeof Reflect === "object" && typeof Reflect.metadata === "function") return Reflect.metadata(k, v);
+};
+`;
+function transformTypeScript(filePath, rawSource, esbuildLoader, config, format = "esm") {
+  if (config.emitDecoratorMetadata) {
+    rawSource = addMetadataDecorators(rawSource);
+  }
+  let banner = "";
+  if (format === "esm" && !/\b(?:const|let|var|function|class)\s+require\b/.test(rawSource)) {
+    banner += `import { createRequire } from 'module';
+const require = createRequire(import.meta.url);
+`;
+  }
+  if (config.emitDecoratorMetadata) {
+    banner += metadataHelper;
+  }
+  const sourceCompilerOptions = config.compilerOptions || {};
+  const compilerOptions = {
+    experimentalDecorators: config.experimentalDecorators || config.emitDecoratorMetadata
+  };
+  for (const key of ["jsx", "jsxFactory", "jsxFragmentFactory", "jsxImportSource", "useDefineForClassFields", "verbatimModuleSyntax", "alwaysStrict"]) {
+    if (sourceCompilerOptions[key] !== void 0) compilerOptions[key] = sourceCompilerOptions[key];
+  }
+  const { code } = transformSync(rawSource, {
+    loader: esbuildLoader,
+    format,
+    target: `node${process.versions.node}`,
+    sourcemap: "inline",
+    sourcefile: filePath,
+    banner,
+    tsconfigRaw: { compilerOptions }
+  });
+  return code;
+}
+
+// src/cjs.ts
+var extensions = [".ts", ".tsx", ".mts", ".cts"];
+var mappedExtensions = {
+  ".js": [".ts", ".tsx"],
+  ".jsx": [".tsx"],
+  ".mjs": [".mts"],
+  ".cjs": [".cts"]
+};
+var configCache = /* @__PURE__ */ new Map();
+var installed = false;
+function getConfig(filePath) {
+  const dir = path2.dirname(filePath);
+  let config = configCache.get(dir);
+  if (!config) {
+    config = loadConfigForDir(dir);
+    configCache.set(dir, config);
+  }
+  return config;
+}
+function isPathLike(request) {
+  return request.startsWith(".") || request.startsWith("/") || request.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(request);
+}
+function installCommonJsHooks() {
+  if (installed) return;
+  installed = true;
+  const moduleAny = Module;
+  for (const extension of extensions) {
+    moduleAny._extensions[extension] = (module, filename) => {
+      const source = fs2.readFileSync(filename, "utf8");
+      const loader = extension === ".tsx" ? "tsx" : "ts";
+      const code = transformTypeScript(filename, source, loader, getConfig(filename), "cjs");
+      module._compile(code, filename);
+    };
+  }
+  const originalResolveFilename = moduleAny._resolveFilename;
+  moduleAny._resolveFilename = function(request, parent, isMain, options) {
+    try {
+      return originalResolveFilename.call(this, request, parent, isMain, options);
+    } catch (error) {
+      if (error?.code !== "MODULE_NOT_FOUND" || typeof request !== "string" || !isPathLike(request)) {
+        throw error;
+      }
+      const ext = path2.extname(request).toLowerCase();
+      const replacements = mappedExtensions[ext];
+      if (!replacements) throw error;
+      const stem = request.slice(0, -ext.length);
+      for (const replacement of replacements) {
+        try {
+          return originalResolveFilename.call(this, stem + replacement, parent, isMain, options);
+        } catch {
+        }
+      }
+      throw error;
+    }
+  };
+}
+
 // src/bin.ts
 var __filename = url.fileURLToPath(import.meta.url);
-var __dirname = path2.dirname(__filename);
-var loaderPath = path2.join(__dirname, "loader.js");
+var __dirname = path3.dirname(__filename);
+var loaderPath = path3.join(__dirname, "loader.js");
 var loaderUrl = url.pathToFileURL(loaderPath).href;
 var tsArcConfig = loadConfigForDir(process.cwd());
 function registerLoader() {
+  installCommonJsHooks();
   register(loaderUrl, import.meta.url, { data: tsArcConfig });
 }
 async function setArcTsConfig(directory) {
@@ -196,7 +555,7 @@ async function setArcTsConfig(directory) {
 }
 async function loadModule(scriptUrl) {
   const scriptPath = url.fileURLToPath(scriptUrl);
-  await setArcTsConfig(path2.dirname(scriptPath));
+  await setArcTsConfig(path3.dirname(scriptPath));
   registerLoader();
   await import(scriptUrl);
 }
