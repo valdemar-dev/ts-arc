@@ -24,6 +24,7 @@
         "reflect-metadata": "^0.2.2"
     },
     "exports": {
+        ".": "./dist/bin.js",
         "./register": "./dist/register.js"
     }
 }

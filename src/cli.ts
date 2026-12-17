@@ -46,6 +46,11 @@ if (process.env[CHILD_ENV_VAR] !== '1') {
         }
     );
 
+    if (result.error) {
+        console.error(result.error);
+        process.exit(1);
+    }
+
     if (result.signal) {
         process.kill(process.pid, result.signal);
     }
@@ -64,7 +69,7 @@ if (process.env[CHILD_ENV_VAR] !== '1') {
     const scriptPath = path.resolve(script);
     const scriptUrl = url.pathToFileURL(scriptPath).href;
 
-    process.argv = [process.argv[0], script, ...process.argv.slice(3)];
+    process.argv = [process.argv[0], scriptPath, ...process.argv.slice(3)];
 
     const { loadModule } = await import('./bin');
 

@@ -1,140 +1,74 @@
 #!/usr/bin/env node
-import * as fs from 'fs';
-import * as path from 'path';
-import * as url from 'url';
-import { createRequire } from 'module';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as url from 'node:url';
+import { createRequire } from 'node:module';
 import { builtinModules } from 'node:module';
+import { ArcConfig, createDefaultConfig, loadConfigForDir } from './config';
 
 const require = createRequire(import.meta.url);
 const { transformSync } = require('esbuild');
 
-let config: { baseUrl: string | null; paths: Record<string, string[]>; tsconfigDir: string | null; emitDecoratorMetadata: boolean; experimentalDecorators: boolean } = {
-    baseUrl: null,
-    paths: {},
-    tsconfigDir: null,
-    emitDecoratorMetadata: false,
-    experimentalDecorators: false
-};
+let config: ArcConfig = createDefaultConfig();
 
-function stripJsonComments(input: string): string {
-    let output = '';
-    let insideString = false;
-    let i = 0;
-
-    while (i < input.length) {
-        const char = input[i];
-
-        if (insideString) {
-            output += char;
-            if (char === '"' && input[i - 1] !== '\\') insideString = false;
-            i++;
-            continue;
-        }
-
-        if (char === '"') {
-            insideString = true;
-            output += char;
-            i++;
-            continue;
-        }
-
-        if (char === '/' && input[i + 1] === '/') {
-            i += 2;
-            while (i < input.length && input[i] !== '\n') i++;
-            continue;
-        }
-
-        if (char === '/' && input[i + 1] === '*') {
-            i += 2;
-            while (i < input.length) {
-                if (input[i - 1] === '*' && input[i] === '/') {
-                    i++;
-                    break;
-                }
-                i++;
-            }
-            continue;
-        }
-
-        output += char;
-        i++;
+export function initialize(data?: ArcConfig) {
+    if (data && typeof data === 'object' && data.paths && typeof data.emitDecoratorMetadata === 'boolean') {
+        config = data;
+        return;
     }
-
-    return output;
+    config = loadConfigForDir(process.cwd());
 }
 
-function loadConfig(filePath: string): any {
-    const content = fs.readFileSync(filePath, 'utf8');
-    const stripped = stripJsonComments(content);
-    const config = JSON.parse(stripped);
-
-    if (!config.extends) return config;
-
-    const extendsVal = config.extends;
-    const tsconfigDir = path.dirname(filePath);
-    let extendsPath: string;
-
-    if (extendsVal.startsWith('./') || extendsVal.startsWith('../')) {
-        extendsPath = path.resolve(tsconfigDir, extendsVal);
-        if (!extendsPath.endsWith('.json')) extendsPath += '.json';
-    } else {
-        try { extendsPath = require.resolve(extendsVal); }
-        catch { extendsPath = require.resolve(extendsVal + '/tsconfig.json'); }
-    }
-
-    const baseConfig = loadConfig(extendsPath);
-    const merged = { ...baseConfig, ...config };
-    merged.compilerOptions = { ...(baseConfig.compilerOptions || {}), ...(config.compilerOptions || {}) };
-    return merged;
+function getPathsBase(): string | null {
+    return config.baseUrl ?? config.tsconfigDir;
 }
 
-function findTsConfig(dir: string): string | null {
-    let current = dir;
-    while (current !== path.parse(current).root) {
-        const tsconfigPath = path.join(current, 'tsconfig.json');
-        if (fs.existsSync(tsconfigPath)) return tsconfigPath;
-        current = path.dirname(current);
-    }
-    return null;
+function sortedPathKeys(paths: Record<string, string[]>): string[] {
+    return Object.keys(paths).sort((a, b) => {
+        const aStar = a.indexOf('*');
+        const bStar = b.indexOf('*');
+        if (aStar === -1 && bStar !== -1) return -1;
+        if (aStar !== -1 && bStar === -1) return 1;
+        const aPrefix = aStar === -1 ? a.length : aStar;
+        const bPrefix = bStar === -1 ? b.length : bStar;
+        return bPrefix - aPrefix;
+    });
 }
 
-const tsconfigPath = findTsConfig(process.cwd());
+function matchPathPattern(key: string, specifier: string): string | null {
+    const starIndex = key.indexOf('*');
+    if (starIndex === -1) return specifier === key ? '' : null;
 
-if (tsconfigPath) {
-    const mergedConfig = loadConfig(tsconfigPath);
-    const compilerOptions = mergedConfig.compilerOptions || {};
-    const tsconfigDir = path.dirname(tsconfigPath);
-    const baseUrlStr = compilerOptions.baseUrl;
-
-    config.baseUrl = baseUrlStr ? path.resolve(tsconfigDir, baseUrlStr) : path.resolve(tsconfigDir);
-    config.paths = compilerOptions.paths || {};
-    config.tsconfigDir = tsconfigDir;
-    config.emitDecoratorMetadata = compilerOptions.emitDecoratorMetadata || false;
-    config.experimentalDecorators = compilerOptions.experimentalDecorators || false;
+    const prefix = key.slice(0, starIndex);
+    const suffix = key.slice(starIndex + 1);
+    if (!specifier.startsWith(prefix) || !specifier.endsWith(suffix)) return null;
+    if (specifier.length < prefix.length + suffix.length) return null;
+    return specifier.slice(prefix.length, specifier.length - suffix.length);
 }
 
-function getEffectiveBase(): string | null {
-    const { baseUrl, tsconfigDir } = config;
-    if (baseUrl) {
-        return path.resolve(tsconfigDir ?? process.cwd(), baseUrl);
-    }
-    return null;
+function mapPathTarget(target: string, capture: string, isWildcard: boolean): string {
+    return isWildcard ? target.replace(/\*/g, capture) : target;
 }
 
 function resolveLocalSync(baseDir: string, relativePath: string): { url: string } {
     const fullPath = path.resolve(baseDir, relativePath);
-    const candidates = [
-        fullPath,
-        fullPath + '.ts',
-        fullPath + '.mjs',
-        fullPath + '.cjs',
-        fullPath + '.js',
-        fullPath + '.tsx',
-        path.join(fullPath, 'index.ts'),
-        path.join(fullPath, 'index.tsx'),
-        path.join(fullPath, 'page.ts'),
-        path.join(fullPath, 'page.tsx')
-    ];
+    const candidates = [fullPath];
+    const ext = path.extname(fullPath).toLowerCase();
+    const mappedExtensions: Record<string, string[]> = {
+        '.js': ['.ts', '.tsx'],
+        '.jsx': ['.tsx'],
+        '.mjs': ['.mts'],
+        '.cjs': ['.cts']
+    };
+
+    if (mappedExtensions[ext]) {
+        const stem = fullPath.slice(0, -ext.length);
+        for (const replacement of mappedExtensions[ext]) candidates.push(stem + replacement);
+    }
+
+    const extensions = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
+    for (const extension of extensions) candidates.push(fullPath + extension);
+    for (const extension of extensions) candidates.push(path.join(fullPath, 'index' + extension));
 
     for (const candidate of candidates) {
         if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
@@ -166,12 +100,28 @@ function resolveBareSync(specifier: string, parentPath: string): string {
     }
 }
 
+function getPackageType(filePath: string): 'module' | 'commonjs' {
+    let currentDir = path.dirname(filePath);
+    const root = path.parse(currentDir).root;
+
+    while (true) {
+        const pkgPath = path.join(currentDir, 'package.json');
+        if (fs.existsSync(pkgPath)) {
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+            return pkg.type === 'module' ? 'module' : 'commonjs';
+        }
+        if (currentDir === root) break;
+        currentDir = path.dirname(currentDir);
+    }
+    return 'commonjs';
+}
+
 function getFormatSync(urlStr: string): string {
     const urlObj = new URL(urlStr);
     if (urlObj.protocol === 'node:') return 'builtin';
     if (urlObj.protocol !== 'file:') throw new Error(`Unsupported protocol: ${urlObj.protocol}`);
 
-    const filePath = url.fileURLToPath(urlStr);
+    const filePath = url.fileURLToPath(urlObj);
     const ext = path.extname(filePath).toLowerCase();
 
     if (ext === '.wasm') return 'wasm';
@@ -180,24 +130,13 @@ function getFormatSync(urlStr: string): string {
     if (ext === '.mjs') return 'module';
     if (ext === '.cjs') return 'commonjs';
     if (ext !== '.js') throw new Error(`Unknown file extension: ${ext}`);
-
-    let currentDir = path.dirname(filePath);
-    while (currentDir !== path.parse(currentDir).root) {
-        const pkgPath = path.join(currentDir, 'package.json');
-        if (fs.existsSync(pkgPath)) {
-            const pkgContent = fs.readFileSync(pkgPath, 'utf8');
-            const pkg = JSON.parse(pkgContent);
-            if (pkg.type === 'module') return 'module';
-            return 'commonjs';
-        }
-        currentDir = path.dirname(currentDir);
-    }
-    return 'commonjs';
+    return getPackageType(filePath);
 }
 
 function getRuntimeType(typeStr: string): string {
     typeStr = typeStr.replace(/\s+/g, '');
-    if (typeStr.includes('|') || typeStr.includes('&') || typeStr === 'any' || typeStr === 'unknown' || typeStr === 'never') {
+    typeStr = typeStr.replace(/^readonly(?=[A-Za-z_$[{(])/, '');
+    if (!typeStr || typeStr.includes('|') || typeStr.includes('&') || typeStr === 'any' || typeStr === 'unknown' || typeStr === 'never') {
         return 'Object';
     }
     if (typeStr === 'void') {
@@ -206,7 +145,7 @@ function getRuntimeType(typeStr: string): string {
     if (typeStr.endsWith('[]')) {
         return 'typeof Array === "undefined" ? Object : Array';
     }
-    const genericMatch = typeStr.match(/^(\w+)<.*>$/);
+    const genericMatch = typeStr.match(/^([A-Za-z_$][\w$]*)<.*>$/);
     if (genericMatch) {
         const base = genericMatch[1];
         return `typeof ${base} === "undefined" ? Object : ${base}`;
@@ -229,7 +168,125 @@ function getRuntimeType(typeStr: string): string {
         }
         return val;
     }
-    return `typeof ${typeStr} === "undefined" ? Object : ${typeStr}`;
+    if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(typeStr)) {
+        return 'Object';
+    }
+    const parts = typeStr.split('.');
+    const checks: string[] = [];
+    let current = parts[0];
+    checks.push(`typeof ${current} === "undefined"`);
+    for (let i = 1; i < parts.length; i++) {
+        current += '.' + parts[i];
+        checks.push(`typeof ${current} === "undefined"`);
+    }
+    let result = current;
+    for (let i = checks.length - 1; i >= 0; i--) {
+        result = `${checks[i]} ? Object : (${result})`;
+    }
+    return result;
+}
+
+function splitTopLevel(input: string, delimiter: string): string[] {
+    const parts: string[] = [];
+    let current = '';
+    let depth = 0;
+    let angleDepth = 0;
+    let quote = '';
+
+    for (let i = 0; i < input.length; i++) {
+        const char = input[i];
+        if (quote) {
+            current += char;
+            if (char === '\\' && i + 1 < input.length) {
+                current += input[++i];
+            } else if (char === quote) {
+                quote = '';
+            }
+            continue;
+        }
+        if (char === '"' || char === "'" || char === '`') {
+            quote = char;
+            current += char;
+            continue;
+        }
+        if (char === '(' || char === '[' || char === '{') depth++;
+        else if (char === ')' || char === ']' || char === '}') depth--;
+        else if (char === '<') angleDepth++;
+        else if (char === '>' && input[i - 1] !== '=' && angleDepth > 0) angleDepth--;
+        if (char === delimiter && depth === 0 && angleDepth === 0) {
+            parts.push(current);
+            current = '';
+            continue;
+        }
+        current += char;
+    }
+    parts.push(current);
+    return parts;
+}
+
+function getParamType(param: string): string {
+    const trimmed = param.trim();
+    if (!trimmed) return 'Object';
+
+    let colon = -1;
+    let depth = 0;
+    let quote = '';
+    for (let i = 0; i < trimmed.length; i++) {
+        const char = trimmed[i];
+        if (quote) {
+            if (char === '\\') { i++; continue; }
+            if (char === quote) quote = '';
+            continue;
+        }
+        if (char === '"' || char === "'" || char === '`') { quote = char; continue; }
+        if (char === '(' || char === '[' || char === '{' || char === '<') depth++;
+        else if (char === ')' || char === ']' || char === '}' || char === '>') {
+            if (depth > 0) depth--;
+        } else if (char === ':' && depth === 0) {
+            colon = i;
+            break;
+        }
+    }
+    if (colon === -1) return 'Object';
+
+    let typeStr = trimmed.slice(colon + 1).trim();
+    depth = 0;
+    quote = '';
+    for (let i = 0; i < typeStr.length; i++) {
+        const char = typeStr[i];
+        if (quote) {
+            if (char === '\\') { i++; continue; }
+            if (char === quote) quote = '';
+            continue;
+        }
+        if (char === '"' || char === "'" || char === '`') { quote = char; continue; }
+        if (char === '(' || char === '[' || char === '{' || char === '<') depth++;
+        else if (char === ')' || char === ']' || char === '}' || char === '>') {
+            if (depth > 0) depth--;
+        } else if (char === '=' && typeStr[i + 1] !== '>' && depth === 0) {
+            typeStr = typeStr.slice(0, i).trim();
+            break;
+        }
+    }
+    return typeStr || 'Object';
+}
+
+function braceDelta(line: string): number {
+    let delta = 0;
+    let quote = '';
+    for (let i = 0; i < line.length; i++) {
+        const char = line[i];
+        if (quote) {
+            if (char === '\\') { i++; continue; }
+            if (char === quote) quote = '';
+            continue;
+        }
+        if (char === '"' || char === "'" || char === '`') { quote = char; continue; }
+        if (char === '/' && line[i + 1] === '/') break;
+        if (char === '{') delta++;
+        else if (char === '}') delta--;
+    }
+    return delta;
 }
 
 function addMetadataDecorators(code: string): string {
@@ -237,10 +294,19 @@ function addMetadataDecorators(code: string): string {
     const newLines = [...lines];
     const insertions: { line: number; content: string[] }[] = [];
     let inClass = false;
+    let classDepth = 0;
     let classDecoratorEnd = -1;
     let classIndent = '';
     let constructorParamTypes: string[] = [];
     let currentDecorators: number[] = [];
+
+    const addClassMetadata = () => {
+        insertions.push({
+            line: classDecoratorEnd,
+            content: [`${classIndent}@__metadata("design:paramtypes", [${constructorParamTypes.join(', ')}])`]
+        });
+    };
+
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         const trimLine = line.trim();
@@ -248,27 +314,27 @@ function addMetadataDecorators(code: string): string {
             currentDecorators.push(i);
             continue;
         }
-        if (trimLine.startsWith('class ') || trimLine.startsWith('export class ')) {
+        if (/^(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+/.test(trimLine)) {
             inClass = true;
             constructorParamTypes = [];
             classIndent = line.match(/^\s*/)?.[0] || '';
             classDecoratorEnd = currentDecorators.length > 0 ? currentDecorators[currentDecorators.length - 1] + 1 : i;
+            classDepth = braceDelta(line);
             currentDecorators = [];
-            continue;
-        }
-        if (inClass && trimLine.startsWith('}')) {
-            const metas: string[] = [];
-            if (constructorParamTypes.length > 0 || true) { // always add if class has ctor or not
-                metas.push(`${classIndent}@__metadata("design:paramtypes", [${constructorParamTypes.join(', ')}])`);
+            if (classDepth <= 0 && line.includes('{')) {
+                addClassMetadata();
+                inClass = false;
             }
-            if (metas.length > 0) {
-                insertions.push({ line: classDecoratorEnd, content: metas });
-            }
-            inClass = false;
-            currentDecorators = [];
             continue;
         }
         if (inClass) {
+            classDepth += braceDelta(line);
+            if (classDepth <= 0) {
+                addClassMetadata();
+                inClass = false;
+                currentDecorators = [];
+                continue;
+            }
             const propMatch = trimLine.match(/^((?:public|private|protected|static|readonly)\s+)*(\w+)\s*:\s*([^;]+);$/);
             if (propMatch && !trimLine.includes('(')) {
                 const typeStr = propMatch[3];
@@ -284,15 +350,9 @@ function addMetadataDecorators(code: string): string {
             if (methodMatch) {
                 const paramsStr = methodMatch[3];
                 const returnStr = methodMatch[4];
-                const paramTypes: string[] = [];
-                if (paramsStr) {
-                    const params = paramsStr.split(',');
-                    params.forEach(p => {
-                        const ptMatch = p.trim().match(/:\s*([^,]+)/);
-                        const pt = ptMatch ? ptMatch[1].trim() : 'Object';
-                        paramTypes.push(getRuntimeType(pt));
-                    });
-                }
+                const paramTypes = paramsStr
+                    ? splitTopLevel(paramsStr, ',').filter(p => p.trim()).map(p => getRuntimeType(getParamType(p)))
+                    : [];
                 const runtimeReturn = getRuntimeType(returnStr);
                 const indent = line.match(/^\s*/)?.[0] || '';
                 const metas: string[] = [
@@ -305,18 +365,12 @@ function addMetadataDecorators(code: string): string {
                 currentDecorators = [];
                 continue;
             }
-            const ctorMatch = trimLine.match(/^(?:(public|private|protected)\s+)?constructor\s*\(\s*(.*)\s*\)/);
+            const ctorMatch = trimLine.match(/^(?:(public|private|protected)\s+)?constructor\s*\(\s*(.*?)\s*\)\s*(?:\{|$|;)/);
             if (ctorMatch) {
                 const paramsStr = ctorMatch[2];
-                constructorParamTypes = [];
-                if (paramsStr) {
-                    const params = paramsStr.split(',');
-                    params.forEach(p => {
-                        const paramMatch = p.trim().match(/^.*?:\s*([^,]+)/);
-                        const paramType = paramMatch ? paramMatch[1].trim() : 'Object';
-                        constructorParamTypes.push(getRuntimeType(paramType));
-                    });
-                }
+                constructorParamTypes = paramsStr
+                    ? splitTopLevel(paramsStr, ',').filter(p => p.trim()).map(p => getRuntimeType(getParamType(p)))
+                    : [];
                 currentDecorators = [];
                 continue;
             }
@@ -330,107 +384,100 @@ function addMetadataDecorators(code: string): string {
     return newLines.join('\n');
 }
 
+function resolveCopycat(specifier: string): string {
+    const u = new URL(specifier);
+    const real = u.searchParams.get("real");
+    if (!real) {
+        throw new Error("Copycat file URI is missing the `real` searchparam.");
+    }
+
+    const pretendPath = url.fileURLToPath(new URL(`file://${u.pathname}`));
+    const out = new URL(url.pathToFileURL(pretendPath).href);
+    out.searchParams.set("copycat", "true");
+    out.searchParams.set("real", real);
+    return out.href;
+}
+
+function resolvePathAlias(specifier: string): { url: string } | null {
+    const base = getPathsBase();
+    if (!base) return null;
+
+    const paths = config.paths || {};
+    for (const key of sortedPathKeys(paths)) {
+        const capture = matchPathPattern(key, specifier);
+        if (capture === null) continue;
+
+        const targets = paths[key];
+        if (!Array.isArray(targets)) continue;
+        const isWildcard = key.includes('*');
+
+        for (const target of targets) {
+            const mapped = mapPathTarget(target, capture, isWildcard);
+            try {
+                return resolveLocalSync(base, mapped);
+            } catch (error: any) {
+                if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
+            }
+        }
+    }
+    return null;
+}
+
+function isPathLike(specifier: string): boolean {
+    return specifier.startsWith('.') ||
+        specifier.startsWith('/') ||
+        specifier.startsWith('\\') ||
+        /^[a-zA-Z]:[\\/]/.test(specifier);
+}
+
 export async function resolve(
     specifier: string,
     context: { parentURL?: string },
     nextResolve: (specifier: string, context: { parentURL?: string }) => Promise<{ url: string; format?: string; shortCircuit?: boolean }>
 ): Promise<{ url: string; format?: string; shortCircuit?: boolean }> {
     let parentPath = process.cwd();
-    
+
     if (context.parentURL) {
         const parentUrl = new URL(context.parentURL);
-
         if (parentUrl.protocol === "file:") {
             parentPath = path.dirname(url.fileURLToPath(parentUrl));
         } else if (parentUrl.protocol === "copycat:") {
             parentPath = path.dirname(parentUrl.pathname);
-        } else {
-            parentPath = process.cwd();
         }
     }
 
-    // if you import using copycat it'll pretend to be a different file,
-    // module resolution still makes it out to be a file:// uri though
     if (specifier.startsWith("copycat://")) {
-        const u = new URL(specifier);
-
-        const real = u.searchParams.get("real");
-        if (!real) {
-            throw new Error("Copycat file URI is missing the `real` searchparam.");
-        }
-
-        // the pretend path is the copycat URL's pathname
-        const pretendPath = path.resolve(u.pathname);
-        const fileUrl = url.pathToFileURL(pretendPath).href;
-
-        const out = new URL(fileUrl);
-        out.searchParams.set("copycat", "true");
-        out.searchParams.set("real", real);
-        return {
-            url: out.href,
-            shortCircuit: true
-        };
+        return { url: resolveCopycat(specifier), shortCircuit: true };
     }
 
     if (specifier.startsWith('file://')) {
-        const filePath = url.fileURLToPath(specifier);
-        const dir = path.dirname(filePath);
-        const baseName = path.basename(filePath);
-        const resolved = await resolveLocal(dir, baseName);
+        const fileUrl = new URL(specifier);
+        const filePath = url.fileURLToPath(fileUrl);
+        const resolved = resolveLocalSync(path.dirname(filePath), path.basename(filePath));
+        const out = new URL(resolved.url);
+        out.search = fileUrl.search;
+        out.hash = fileUrl.hash;
+        return { url: out.href, shortCircuit: true };
+    }
+
+    if (isPathLike(specifier)) {
+        const resolved = resolveLocalSync(parentPath, specifier);
         return { ...resolved, shortCircuit: true };
     }
 
-    const isPathLike = specifier.startsWith('.') || specifier.startsWith('/');
+    const aliased = resolvePathAlias(specifier);
+    if (aliased) return { ...aliased, shortCircuit: true };
 
-    if (isPathLike) {
-        const resolved = await resolveLocal(parentPath, specifier);
-        return { ...resolved, shortCircuit: true };
-    } else {
-        const { paths } = config;
-        const effectiveBase = getEffectiveBase();
-
-        for (const key of Object.keys(paths)) {
-            let capture: string | null = null;
-            const isWildcard = key.endsWith('/*');
-            const prefix = isWildcard ? key.slice(0, -2) : key;
-
-            if (isWildcard && specifier.startsWith(prefix + '/')) {
-                capture = specifier.slice(prefix.length + 1);
-            } else if (!isWildcard && specifier === key) {
-                capture = '';
-            }
-
-            if (capture !== null) {
-                for (const target of paths[key]) {
-                    const mapped = isWildcard ? target.replace(/\*/g, capture) : target;
-                    if (effectiveBase) {
-                        try {
-                            const resolved = await resolveLocal(effectiveBase, mapped);
-                            return { ...resolved, shortCircuit: true };
-                        } catch (error: any) {
-                            if (error.code !== 'ERR_MODULE_NOT_FOUND') {
-                                throw error;
-                            }
-                        }
-                    }
-                }
-            }
+    if (config.baseUrl) {
+        try {
+            const resolved = resolveLocalSync(config.baseUrl, specifier);
+            return { ...resolved, shortCircuit: true };
+        } catch (error: any) {
+            if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
         }
-
-        if (effectiveBase) {
-            try {
-                const resolved = await resolveLocal(effectiveBase, specifier);
-                return { ...resolved, shortCircuit: true };
-            } catch (error: any) {
-                if (error.code !== 'ERR_MODULE_NOT_FOUND') {
-                    throw error;
-                }
-            }
-        }
-
-        const resolvedUrl = resolveBareSync(specifier, parentPath);
-        return { url: resolvedUrl, shortCircuit: true };
     }
+
+    return nextResolve(specifier, context);
 }
 
 export async function load(
@@ -438,157 +485,142 @@ export async function load(
     context: { format?: string },
     nextLoad: (url: string, context: { format?: string }) => Promise<{ format: string; source?: string | Buffer; shortCircuit?: boolean }>
 ): Promise<{ format: string; source?: string | Buffer; shortCircuit?: boolean }> {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'file:' && u.protocol !== 'node:') {
+        return nextLoad(urlStr, context);
+    }
     return loadSync(urlStr, context, () => { throw new Error('Chaining not supported'); });
+}
+
+const metadataHelper = `
+var __metadata = (this && this.__metadata) || function (k, v) {
+    if (typeof Reflect === "object" && typeof Reflect.metadata === "function") return Reflect.metadata(k, v);
+};
+`;
+
+function transformTypeScript(filePath: string, rawSource: string, esbuildLoader: 'ts' | 'tsx'): string {
+    if (config.emitDecoratorMetadata) {
+        rawSource = addMetadataDecorators(rawSource);
+    }
+
+    const declaresRequire = /\b(?:const|let|var|function|class)\s+require\b/.test(rawSource);
+    let banner = '';
+    if (!declaresRequire) {
+        banner += `import { createRequire } from 'module';\nconst require = createRequire(import.meta.url);\n`;
+    }
+    if (config.emitDecoratorMetadata) {
+        banner += metadataHelper;
+    }
+
+    const sourceCompilerOptions = config.compilerOptions || {};
+    const compilerOptions: Record<string, any> = {
+        experimentalDecorators: config.experimentalDecorators || config.emitDecoratorMetadata
+    };
+    for (const key of ['jsx', 'jsxFactory', 'jsxFragmentFactory', 'jsxImportSource', 'useDefineForClassFields', 'verbatimModuleSyntax', 'alwaysStrict']) {
+        if (sourceCompilerOptions[key] !== undefined) compilerOptions[key] = sourceCompilerOptions[key];
+    }
+
+    const { code } = transformSync(rawSource, {
+        loader: esbuildLoader,
+        format: 'esm',
+        target: `node${process.versions.node}`,
+        sourcemap: 'inline',
+        sourcefile: filePath,
+        banner,
+        tsconfigRaw: { compilerOptions }
+    });
+    return code;
 }
 
 export function loadSync(
     urlStr: string,
     context: { format?: string },
-    nextLoadSync: (url: string, context: { format?: string }) => { format: string; source?: string | Buffer; shortCircuit?: boolean }
+    _nextLoadSync: (url: string, context: { format?: string }) => { format: string; source?: string | Buffer; shortCircuit?: boolean }
 ): { format: string; source?: string | Buffer; shortCircuit?: boolean } {
     const u = new URL(urlStr);
 
-    // serve the real file when the URL has the copycat flag
-    if (u.searchParams.has("copycat")) {
-        const realEncoded = u.searchParams.get("real");
-        if (!realEncoded) {
+    if (u.searchParams.get("copycat") === "true") {
+        const realPath = u.searchParams.get("real");
+        if (!realPath) {
             throw new Error("Copycat file URI is missing the `real` searchparam.");
         }
-        const realPath = decodeURIComponent(realEncoded);
         const ext = path.extname(realPath).toLowerCase();
-        if (ext === ".ts" || ext === ".tsx") {
-            const { code } = transformSync(fs.readFileSync(realPath, "utf8"), {
-                loader: ext === ".tsx" ? "tsx" : "ts",
-                format: "esm",
-                target: `node${process.versions.node}`,
-                sourcemap: "inline",
-                sourcefile: realPath,
-            });
-            return {
-                format: "module",
-                source: code,
-                shortCircuit: true
-            };
+        if (ext === ".ts" || ext === ".tsx" || ext === ".mts" || ext === ".cts") {
+            const code = transformTypeScript(realPath, fs.readFileSync(realPath, "utf8"), ext === ".tsx" ? "tsx" : "ts");
+            return { format: "module", source: code, shortCircuit: true };
         }
-        const code = fs.readFileSync(realPath, "utf8");
-        const format = ext === ".cjs" ? "commonjs" : "module";
+        const format = ext === ".json" ? "json"
+            : ext === ".wasm" ? "wasm"
+            : ext === ".mjs" ? "module"
+            : ext === ".cjs" ? "commonjs"
+            : ext === ".js" ? getPackageType(realPath)
+            : "module";
         return {
             format,
-            source: code,
+            source: fs.readFileSync(realPath),
             shortCircuit: true
         };
     }
 
-    if (urlStr.endsWith('.ts') || urlStr.endsWith('.tsx')) {
-        const esbuildLoader: 'ts' | 'tsx' = urlStr.endsWith('.tsx') ? 'tsx' : 'ts';
-        const filePath = url.fileURLToPath(urlStr);
-        let rawSource = fs.readFileSync(filePath, 'utf8');
-        if (config.emitDecoratorMetadata) {
-            rawSource = addMetadataDecorators(rawSource);
+    if (u.protocol === 'file:') {
+        const filePath = url.fileURLToPath(u);
+        const ext = path.extname(filePath).toLowerCase();
+        if (ext === '.ts' || ext === '.tsx' || ext === '.mts' || ext === '.cts') {
+            const code = transformTypeScript(filePath, fs.readFileSync(filePath, 'utf8'), ext === '.tsx' ? 'tsx' : 'ts');
+            return {
+                format: 'module',
+                source: code,
+                shortCircuit: true,
+            };
         }
-        let banner = `
-import { createRequire } from 'module';
-const require = createRequire(import.meta.url);
-`;
-        if (config.emitDecoratorMetadata) {
-            banner += `
-var __metadata = (this && this.__metadata) || function (k, v) {
-    if (typeof Reflect === "object" && typeof Reflect.metadata === "function") return Reflect.metadata(k, v);
-};
-`;
-        }
-        const transformOptions = {
-            loader: esbuildLoader,
-            format: 'esm',
-            target: `node${process.versions.node}`,
-            sourcemap: 'inline',
-            sourcefile: filePath,
-            banner: banner,
-            tsconfigRaw: {
-                compilerOptions: {
-                    experimentalDecorators: config.experimentalDecorators
-                }
-            }
-        };
-        const { code } = transformSync(rawSource, transformOptions);
-        return {
-            format: 'module',
-            source: code,
-            shortCircuit: true,
-        };
-    } else {
+
         const format = getFormatSync(urlStr);
-        let source: string | Buffer | undefined;
-        if (format !== 'builtin') {
-            const filePath = url.fileURLToPath(urlStr);
-            source = fs.readFileSync(filePath);
-        }
+        const source = format === 'builtin' ? undefined : fs.readFileSync(filePath);
         return { format, source, shortCircuit: true };
     }
+
+    return { format: getFormatSync(urlStr), source: undefined, shortCircuit: true };
 }
 
-export function resolveSync(specifier: any, context: { parentURL: string }) {
+export function resolveSync(specifier: string, context: { parentURL?: string }) {
     let parentPath = process.cwd();
     if (context.parentURL) {
-        parentPath = path.dirname(url.fileURLToPath(context.parentURL));
+        const parentUrl = new URL(context.parentURL);
+        if (parentUrl.protocol === "file:") {
+            parentPath = path.dirname(url.fileURLToPath(parentUrl));
+        } else if (parentUrl.protocol === "copycat:") {
+            parentPath = path.dirname(parentUrl.pathname);
+        }
+    }
+
+    if (specifier.startsWith("copycat://")) {
+        return { url: resolveCopycat(specifier), shortCircuit: true };
     }
 
     if (specifier.startsWith("file://")) {
-        const filePath = url.fileURLToPath(specifier);
-        const dir = path.dirname(filePath);
-        const baseName = path.basename(filePath);
-        const resolved = resolveLocalSync(dir, baseName);
-        return { ...resolved, shortCircuit: true };
+        const fileUrl = new URL(specifier);
+        const filePath = url.fileURLToPath(fileUrl);
+        const resolved = resolveLocalSync(path.dirname(filePath), path.basename(filePath));
+        const out = new URL(resolved.url);
+        out.search = fileUrl.search;
+        out.hash = fileUrl.hash;
+        return { url: out.href, shortCircuit: true };
     }
 
-    const isPathLike = specifier.startsWith(".") || specifier.startsWith("/");
-    if (isPathLike) {
+    if (isPathLike(specifier)) {
         const resolved = resolveLocalSync(parentPath, specifier);
         return { ...resolved, shortCircuit: true };
     }
 
-    const { paths } = config;
-    const effectiveBase = getEffectiveBase();
+    const aliased = resolvePathAlias(specifier);
+    if (aliased) return { ...aliased, shortCircuit: true };
 
-    for (const key of Object.keys(paths)) {
-        let capture: string | null = null;
-        const isWildcard = key.endsWith("/*");
-        const prefix = isWildcard ? key.slice(0, -2) : key;
-
-        if (isWildcard && specifier.startsWith(prefix + "/")) {
-            capture = specifier.slice(prefix.length + 1);
-        } else if (!isWildcard && specifier === key) {
-            capture = "";
-        }
-
-        if (capture !== null) {
-            for (const target of paths[key]) {
-                const mapped = isWildcard
-                    ? target.replace(/\*/g, capture)
-                    : target;
-
-                if (effectiveBase) {
-                    try {
-                        const resolved = resolveLocalSync(effectiveBase, mapped);
-                        return { ...resolved, shortCircuit: true };
-                    } catch (e: any) {
-                        if (e.code !== "ERR_MODULE_NOT_FOUND") {
-                            throw e;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (effectiveBase) {
+    if (config.baseUrl) {
         try {
-            const resolved = resolveLocalSync(effectiveBase, specifier);
+            const resolved = resolveLocalSync(config.baseUrl, specifier);
             return { ...resolved, shortCircuit: true };
         } catch (e: any) {
-            if (e.code !== "ERR_MODULE_NOT_FOUND") {
-                throw e;
-            }
+            if (e.code !== "ERR_MODULE_NOT_FOUND") throw e;
         }
     }
 
